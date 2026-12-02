@@ -1,0 +1,122 @@
+# Nightly build of the low-level traffic history file the app downloads
+# (Scripts/build_traffic_history.py). Data: adsb.lol (ODbL).
+#
+# adsb.lol publishes each UTC day's archive at about 03:25 UTC the next
+# day, so this runs at 04:30. Each run builds yesterday plus any of the
+# last 28 days still missing (at most MAX_BUILDS, so a fresh repo fills
+# up over a few nights or with one manual run), keeps the per-day files
+# as assets on the "traffic-history-days" release, drops days older than
+# KEEP_DAYS, and publishes the merged file as uk-lowlevel.uth.gz on the
+# "traffic-history-latest" release:
+#   https://github.com/<owner>/<repo>/releases/download/traffic-history-latest/uk-lowlevel.uth.gz
+#
+# Release assets of a private repository can't be downloaded without a
+# token, so the releases must live in a public repository. By default
+# they go to this repository; set the repository variable
+# TRAFFIC_HISTORY_REPO (owner/name) and the secret TRAFFIC_HISTORY_TOKEN
+# (a fine-grained token with Contents: read and write on that repository)
+# to publish into a separate public repository instead.
+
+name: Traffic history
+
+on:
+  schedule:
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+    inputs:
+      dates:
+        description: "Space-separated YYYY-MM-DD days to (re)build (blank: yesterday + missing)"
+        required: false
+        default: ""
+      max_builds:
+        description: "Most days to build in this run"
+        required: false
+        default: "4"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: traffic-history
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GH_TOKEN: ${{ secrets.TRAFFIC_HISTORY_TOKEN || github.token }}
+      GH_REPO: ${{ vars.TRAFFIC_HISTORY_REPO || github.repository }}
+      DAYS_TAG: traffic-history-days
+      LATEST_TAG: traffic-history-latest
+      KEEP_DAYS: "35"
+      MERGE_DAYS: "28"
+      MAX_BUILDS: ${{ inputs.max_builds || '4' }}
+      DATES: ${{ inputs.dates || '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: Scripts/build_traffic_history.py
+          sparse-checkout-cone-mode: false
+
+      - name: Make sure the releases exist
+        run: |
+          notes="Low-level (≤ 5,000 ft) UK aircraft traces for UAS Pilot Log. Data: adsb.lol (ODbL). This derived database is made available under the Open Database License (https://opendatacommons.org/licenses/odbl/1-0/)."
+          for tag in "$DAYS_TAG" "$LATEST_TAG"; do
+            if ! gh release view "$tag" >/dev/null 2>&1; then
+              gh release create "$tag" --title "$tag" --notes "$notes" --latest=false
+            fi
+          done
+
+      - name: Fetch existing day files
+        run: |
+          mkdir -p days
+          gh release download "$DAYS_TAG" --pattern 'uth-*.bin' --dir days --clobber || true
+          ls -l days
+
+      - name: Build missing days
+        run: |
+          set -u
+          if [ -n "$DATES" ]; then
+            todo="$DATES"
+          else
+            todo=""
+            for i in $(seq 1 "$MERGE_DAYS"); do
+              d=$(date -u -d "$i days ago" +%F)
+              [ -f "days/uth-$d.bin" ] || todo="$todo $d"
+            done
+          fi
+          built=0; failed=""
+          for d in $todo; do
+            [ "$built" -ge "$MAX_BUILDS" ] && { echo "Leaving the rest for the next run"; break; }
+            echo "::group::$d"
+            if python3 -I Scripts/build_traffic_history.py day "$d" --out days; then
+              gh release upload "$DAYS_TAG" "days/uth-$d.bin" --clobber
+            else
+              failed="$failed $d"
+            fi
+            built=$((built + 1))
+            echo "::endgroup::"
+          done
+          df -h . | tail -1
+          if [ -n "$failed" ]; then
+            echo "::warning::Could not build:$failed (archive not published yet?); will retry next run"
+          fi
+
+      - name: Drop day files older than ${{ env.KEEP_DAYS }} days
+        run: |
+          cutoff=$(date -u -d "$KEEP_DAYS days ago" +%F)
+          gh release view "$DAYS_TAG" --json assets --jq '.assets[].name' |
+          while read -r name; do
+            d=${name#uth-}; d=${d%.bin}
+            if [[ "$name" =~ ^uth-[0-9]{4}-[0-9]{2}-[0-9]{2}\.bin$ && "$d" < "$cutoff" ]]; then
+              gh release delete-asset "$DAYS_TAG" "$name" --yes
+              rm -f "days/$name"
+            fi
+          done
+
+      - name: Merge and publish
+        run: |
+          python3 -I Scripts/build_traffic_history.py merge --days days --last "$MERGE_DAYS" --out uk-lowlevel.uth.gz
+          python3 -I Scripts/build_traffic_history.py stats uk-lowlevel.uth.gz
+          gh release upload "$LATEST_TAG" uk-lowlevel.uth.gz --clobber
